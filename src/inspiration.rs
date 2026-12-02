@@ -12,6 +12,8 @@ use gpui_component::{
 use serde::{Deserialize, Serialize};
 #[path = "inspiration_media.rs"]
 mod media;
+#[path = "inspiration_text.rs"]
+mod text_cards;
 use std::{
     fs,
     io::Write,
@@ -22,6 +24,7 @@ use std::{
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
+use text_cards::{TextChange, TextFolder};
 
 #[derive(Clone, Copy)]
 pub enum Collection {
@@ -62,6 +65,7 @@ enum Kind {
     Link,
     Image,
     Video,
+    Text,
 }
 impl Kind {
     fn label(self) -> &'static str {
@@ -69,6 +73,7 @@ impl Kind {
             Self::Link => "链接",
             Self::Image => "图片",
             Self::Video => "视频",
+            Self::Text => "文字",
         })
     }
     fn action(self) -> &'static str {
@@ -76,6 +81,7 @@ impl Kind {
             Self::Link => "添加链接",
             Self::Image => "导入图片",
             Self::Video => "导入视频",
+            Self::Text => "新建文字",
         })
     }
     fn icon(self) -> IconName {
@@ -83,6 +89,7 @@ impl Kind {
             Self::Link => IconName::Globe,
             Self::Image => IconName::GalleryVerticalEnd,
             Self::Video => IconName::Frame,
+            Self::Text => IconName::File,
         }
     }
     fn accepts(self, path: &Path) -> bool {
@@ -102,7 +109,7 @@ impl Kind {
                 "mts", "m2ts", "3gp",
             ]
             .contains(&extension.as_str()),
-            Self::Link => false,
+            Self::Link | Self::Text => false,
         }
     }
 }
@@ -112,7 +119,12 @@ struct Entry {
     id: String,
     kind: Kind,
     title: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     target: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    body: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    folder: Option<String>,
     #[serde(default)]
     bytes: u64,
     #[serde(skip)]
@@ -122,6 +134,8 @@ struct Entry {
 struct Library {
     #[serde(default)]
     entries: Vec<Entry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    folders: Vec<TextFolder>,
 }
 enum Job {
     Load(PathBuf),
@@ -129,6 +143,7 @@ enum Job {
     Import { kind: Kind, paths: Vec<PathBuf> },
     Remove(String),
     OpenLink(String),
+    Text(TextChange),
     Flush(mpsc::Sender<()>),
 }
 struct Event {
@@ -205,6 +220,9 @@ fn load(root: &Path) -> Result<Library> {
     };
     for entry in &mut library.entries {
         ensure!(valid_id(&entry.id), "Invalid reference identifier");
+        if entry.kind == Kind::Text {
+            continue;
+        }
         if entry.kind == Kind::Link {
             validate_url(&entry.target)?;
         } else {
@@ -284,7 +302,7 @@ fn worker(jobs: mpsc::Receiver<Job>, events: async_channel::Sender<Event>) {
                     error: None,
                 });
                 for entry in &mut library.entries {
-                    if entry.kind != Kind::Link && !entry.thumbnail {
+                    if matches!(entry.kind, Kind::Image | Kind::Video) && !entry.thumbnail {
                         entry.thumbnail = make_thumbnail(&directory, entry).is_ok();
                     }
                 }
@@ -306,6 +324,13 @@ fn worker(jobs: mpsc::Receiver<Job>, events: async_channel::Sender<Event>) {
         let mut message = "已保存";
         let result = (|| -> Result<()> {
             match job {
+                Job::Text(change) => {
+                    close_dialog = !matches!(change, TextChange::Move { .. });
+                    let mut next = library.clone();
+                    change.apply(&mut next)?;
+                    save(root, &next)?;
+                    library = next;
+                }
                 Job::AddLink { title, target } => {
                     let url = validate_url(&target)?;
                     let target = url.to_string();
@@ -329,6 +354,8 @@ fn worker(jobs: mpsc::Receiver<Job>, events: async_channel::Sender<Event>) {
                         Entry {
                             id: unique(),
                             kind: Kind::Link,
+                            body: String::new(),
+                            folder: None,
                             title,
                             target,
                             bytes: 0,
@@ -368,6 +395,8 @@ fn worker(jobs: mpsc::Receiver<Job>, events: async_channel::Sender<Event>) {
                             Entry {
                                 id: id.clone(),
                                 kind,
+                                body: String::new(),
+                                folder: None,
                                 title,
                                 target,
                                 bytes: fs::metadata(path)?.len(),
@@ -433,6 +462,8 @@ fn worker(jobs: mpsc::Receiver<Job>, events: async_channel::Sender<Event>) {
 #[derive(Clone)]
 enum Dialog {
     Link,
+    Text(Option<String>),
+    Folder,
     Remove(String),
 }
 pub struct Inspiration {
@@ -445,9 +476,11 @@ pub struct Inspiration {
     status: String,
     failed: bool,
     active: Kind,
+    folder: Option<String>,
     dialog: Option<Dialog>,
     dialog_error: String,
     title: Entity<InputState>,
+    body: Entity<InputState>,
     url: Entity<InputState>,
     focus: FocusHandle,
     list: ListState,
@@ -460,6 +493,7 @@ pub struct Inspiration {
 impl Inspiration {
     pub fn new(collection: Collection, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let title = cx.new(|cx| InputState::new(window, cx).placeholder(tr("标题（可选）")));
+        let body = cx.new(|cx| InputState::new(window, cx).multi_line(true));
         let url = cx.new(|cx| InputState::new(window, cx).placeholder("https://"));
         let (sender, jobs) = mpsc::channel();
         let (events, receiver) = async_channel::unbounded();
@@ -499,10 +533,12 @@ impl Inspiration {
         let mut subscriptions = Vec::new();
         for input in [&title, &url] {
             subscriptions.push(cx.subscribe_in(input, window, |this, _, event, _, cx| {
-                if matches!(event, InputEvent::PressEnter { .. })
-                    && matches!(this.dialog, Some(Dialog::Link))
-                {
-                    this.add_link(cx);
+                if matches!(event, InputEvent::PressEnter { .. }) && !this.busy {
+                    match this.dialog {
+                        Some(Dialog::Link) => this.add_link(cx),
+                        Some(Dialog::Folder) => this.save_text_form(Dialog::Folder, cx),
+                        _ => {}
+                    }
                 }
             }));
         }
@@ -516,9 +552,11 @@ impl Inspiration {
             status: String::new(),
             failed: false,
             active: Kind::Link,
+            folder: None,
             dialog: None,
             dialog_error: String::new(),
             title,
+            body,
             url,
             focus: cx.focus_handle(),
             list: ListState::new(0, ListAlignment::Top, px(300.)),
@@ -543,6 +581,7 @@ impl Inspiration {
         }
         self.root = root.clone();
         self.library = Library::default();
+        self.folder = None;
         self.loaded = false;
         self.dialog = None;
         self.dialog_error.clear();
@@ -589,11 +628,17 @@ impl Inspiration {
         if self.busy || !self.loaded {
             return;
         }
+        if self.active == Kind::Text {
+            self.open_text_form(Dialog::Text(None), window, cx);
+            return;
+        }
         if self.active == Kind::Link {
             self.dialog = Some(Dialog::Link);
             self.dialog_error.clear();
-            self.title
-                .update(cx, |input, cx| input.set_value("", window, cx));
+            self.title.update(cx, |input, cx| {
+                input.set_placeholder(tr("标题（可选）"), window, cx);
+                input.set_value("", window, cx);
+            });
             self.url.update(cx, |input, cx| {
                 input.set_value("", window, cx);
                 input.focus(window, cx);
@@ -1009,10 +1054,12 @@ impl Inspiration {
                                 div()
                                     .text_size(px(20.))
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .child(if deleting {
-                                        tr("移除记录")
-                                    } else {
-                                        tr("添加链接")
+                                    .child(match dialog {
+                                        Dialog::Link => tr("添加链接"),
+                                        Dialog::Remove(_) => tr("移除记录"),
+                                        Dialog::Folder => tr("新建文件夹"),
+                                        Dialog::Text(None) => tr("新建文字"),
+                                        Dialog::Text(Some(_)) => tr("编辑文字"),
                                     }),
                             )
                             .child(
@@ -1030,7 +1077,12 @@ impl Inspiration {
                     })
                     .when(!deleting, |s| {
                         s.child(Input::new(&self.title).h(px(40.)).disabled(self.busy))
-                            .child(Input::new(&self.url).h(px(40.)).disabled(self.busy))
+                    })
+                    .when(matches!(dialog, Dialog::Link), |s| {
+                        s.child(Input::new(&self.url).h(px(40.)).disabled(self.busy))
+                    })
+                    .when(matches!(dialog, Dialog::Text(_)), |s| {
+                        s.child(Input::new(&self.body).h(px(200.)).disabled(self.busy))
                     })
                     .when(!self.dialog_error.is_empty(), |s| {
                         s.child(
@@ -1057,7 +1109,11 @@ impl Inspiration {
                             .child(
                                 Button::new("save-reference")
                                     .primary()
-                                    .label(if deleting { tr("移除") } else { tr("添加") })
+                                    .label(match dialog {
+                                        Dialog::Remove(_) => tr("移除"),
+                                        Dialog::Text(_) => tr("保存"),
+                                        _ => tr("添加"),
+                                    })
                                     .disabled(self.busy)
                                     .on_click(cx.listener(
                                         |this, _, _, cx| match this.dialog.clone() {
@@ -1065,6 +1121,9 @@ impl Inspiration {
                                                 this.send(Job::Remove(id), "正在保存…", cx)
                                             }
                                             Some(Dialog::Link) => this.add_link(cx),
+                                            Some(form @ (Dialog::Folder | Dialog::Text(_))) => {
+                                                this.save_text_form(form, cx)
+                                            }
                                             _ => {}
                                         },
                                     )),
@@ -1088,7 +1147,15 @@ impl Render for Inspiration {
         let english = crate::i18n::english();
         if self.localized_english != english {
             self.title.update(cx, |input, cx| {
-                input.set_placeholder(tr("标题（可选）"), window, cx);
+                input.set_placeholder(
+                    tr(match self.dialog {
+                        Some(Dialog::Text(_)) => "标题",
+                        Some(Dialog::Folder) => "文件夹名称",
+                        _ => "标题（可选）",
+                    }),
+                    window,
+                    cx,
+                );
             });
             self.localized_english = english;
         }
@@ -1097,7 +1164,10 @@ impl Render for Inspiration {
             .library
             .entries
             .iter()
-            .filter(|entry| entry.kind == self.active)
+            .filter(|entry| {
+                entry.kind == self.active
+                    && (self.active != Kind::Text || entry.folder == self.folder)
+            })
             .cloned()
             .collect();
         let available = (f32::from(window.viewport_size().width) - 228. - 48. - 16.).max(200.);
@@ -1189,6 +1259,9 @@ impl Render for Inspiration {
                     .children(
                         [Kind::Link, Kind::Image, Kind::Video]
                             .into_iter()
+                            .chain(
+                                matches!(self.collection, Collection::Ideas).then_some(Kind::Text),
+                            )
                             .enumerate()
                             .map(|(index, kind)| {
                                 let count = self
@@ -1222,6 +1295,7 @@ impl Render for Inspiration {
                             }),
                     ),
             )
+            .when(self.active == Kind::Text, |s| s.child(self.folder_bar(cx)))
             .when(!self.status.is_empty(), |s| {
                 s.child(
                     div()
@@ -1286,6 +1360,9 @@ impl Render for Inspiration {
                                         .text_color(rgb(colors.muted))
                                         .child(match self.active {
                                             Kind::Link => tr("添加喜欢的网站、作品或参考链接。"),
+                                            Kind::Text => {
+                                                tr("新建文字，或将文字卡片拖到此文件夹。")
+                                            }
                                             Kind::Image => {
                                                 tr("添加图片，点击后使用内置图片查看器打开。")
                                             }
@@ -1312,7 +1389,11 @@ impl Render for Inspiration {
                                             .pr(px(16.))
                                             .pb_4()
                                             .children(entries[start..end].iter().map(|entry| {
-                                                this.media_card(entry.clone(), card_width, cx)
+                                                if entry.kind == Kind::Text {
+                                                    this.text_card(entry, card_width, cx)
+                                                } else {
+                                                    this.media_card(entry.clone(), card_width, cx)
+                                                }
                                             }))
                                             .into_any_element()
                                     }
