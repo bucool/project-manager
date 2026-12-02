@@ -770,7 +770,34 @@ impl Inspiration {
     fn media_card(&self, entry: Entry, width: f32, cx: &Context<Self>) -> AnyElement {
         let colors = self.colors;
         let open = entry.clone();
+        let copy_path = entry.target.clone();
+        #[cfg(windows)]
+        let copy_file = entry.target.clone();
         let id = entry.id.clone();
+        #[cfg(windows)]
+        let copy_file_button = Some(
+            Button::new(SharedString::from(format!("copy-media-file-{id}")))
+                .ghost()
+                .icon(IconName::Copy)
+                .tooltip(tr("复制文件"))
+                .size(px(32.))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    cx.stop_propagation();
+                    match media::copy_file(&copy_file, window) {
+                        Ok(()) => {
+                            this.status = tr("文件已复制").into();
+                            this.failed = false;
+                        }
+                        Err(error) => {
+                            this.status = format!("{} · {error}", tr("复制文件失败"));
+                            this.failed = true;
+                        }
+                    }
+                    cx.notify();
+                })),
+        );
+        #[cfg(not(windows))]
+        let copy_file_button: Option<Button> = None;
         let thumbnail = self
             .root
             .as_ref()
@@ -852,23 +879,23 @@ impl Inspiration {
             .child(
                 div()
                     .p_3()
-                    .flex()
-                    .items_center()
-                    .gap_2()
                     .child(
                         div()
-                            .flex_1()
-                            .min_w_0()
+                            .text_size(px(14.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .truncate()
+                            .child(entry.title),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
                             .child(
                                 div()
-                                    .text_size(px(14.))
-                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .flex_1()
+                                    .min_w_0()
                                     .truncate()
-                                    .child(entry.title),
-                            )
-                            .child(
-                                div()
-                                    .mt_1()
                                     .text_size(px(12.))
                                     .text_color(rgb(colors.muted))
                                     .child(format!(
@@ -882,28 +909,44 @@ impl Inspiration {
                                     )),
                             )
                             .child(
-                                div()
-                                    .mt_1()
-                                    .text_size(px(11.))
-                                    .text_color(rgb(colors.muted))
-                                    .truncate()
-                                    .child(entry.target),
+                                Button::new(SharedString::from(format!("copy-media-path-{id}")))
+                                    .ghost()
+                                    .icon(IconName::SquareTerminal)
+                                    .tooltip(tr("复制文件路径"))
+                                    .size(px(32.))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            copy_path.clone(),
+                                        ));
+                                        this.status = tr("文件路径已复制").into();
+                                        this.failed = false;
+                                        cx.notify();
+                                    })),
+                            )
+                            .children(copy_file_button)
+                            .child(
+                                Button::new(SharedString::from(format!("remove-media-{id}")))
+                                    .ghost()
+                                    .icon(crate::assets::ActionIcon::Trash)
+                                    .tooltip(tr("移除记录"))
+                                    .w(px(36.))
+                                    .h(px(36.))
+                                    .disabled(self.busy)
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        cx.stop_propagation();
+                                        this.dialog = Some(Dialog::Remove(id.clone()));
+                                        this.focus.focus(window);
+                                        cx.notify();
+                                    })),
                             ),
                     )
                     .child(
-                        Button::new(SharedString::from(format!("remove-media-{id}")))
-                            .ghost()
-                            .icon(crate::assets::ActionIcon::Trash)
-                            .tooltip(tr("移除记录"))
-                            .w(px(36.))
-                            .h(px(36.))
-                            .disabled(self.busy)
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                cx.stop_propagation();
-                                this.dialog = Some(Dialog::Remove(id.clone()));
-                                this.focus.focus(window);
-                                cx.notify();
-                            })),
+                        div()
+                            .text_size(px(11.))
+                            .text_color(rgb(colors.muted))
+                            .truncate()
+                            .child(entry.target),
                     ),
             )
             .on_click(cx.listener(move |this, _, window, cx| {

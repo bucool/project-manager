@@ -1,6 +1,32 @@
 use anyhow::{Result, ensure};
 
 #[cfg(windows)]
+pub(super) fn copy_file(path: &str, window: &gpui::Window) -> Result<()> {
+    use clipboard_win::{Clipboard, raw};
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+    ensure!(
+        std::path::Path::new(path).is_file(),
+        "{}",
+        crate::i18n::tr("文件已移动或删除，请重新添加。")
+    );
+    let window_handle = HasWindowHandle::window_handle(window).map_err(anyhow::Error::msg)?;
+    let RawWindowHandle::Win32(handle) = window_handle.as_raw() else {
+        anyhow::bail!("Invalid clipboard owner");
+    };
+    let effect =
+        raw::register_format("Preferred DropEffect").ok_or_else(std::io::Error::last_os_error)?;
+    let _clipboard = Clipboard::new_attempts_for(handle.hwnd.get() as _, 10)?;
+    raw::empty()?;
+    raw::set_file_list(&[path])?;
+    raw::set_without_clear(
+        effect.get(),
+        &windows::Win32::System::Ole::DROPEFFECT_COPY.0.to_le_bytes(),
+    )?;
+    Ok(())
+}
+
+#[cfg(windows)]
 struct Apartment;
 #[cfg(windows)]
 impl Apartment {
